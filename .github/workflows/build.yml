@@ -35,8 +35,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - run: pip install "flet==1.1.4" "flet-cli==1.1.4" "flet-web==1.1.4"
+      - run: pip install "flet==1.1.4" "flet-cli==1.1.4" "flet-web==1.1.4" "flet-camera==1.1.4" "flet-audio==1.1.4" fonttools
       - run: flet publish --app-name MoodTunes --route-url-strategy hash --base-url "${{ github.event.repository.name }}"
+      - run: python tools/prepare_site.py dist
       - uses: actions/upload-pages-artifact@v3
         with: { path: dist }
       - id: deploy

@@ -19,7 +19,8 @@
 | `app.py` | מחבר בין המצלמה, זיהוי הפנים, המוזיקה והמסך |
 | `views.py`, `state.py`, `strings.py` | מסכים, מצב האפליקציה, טקסטים |
 | `vision.py` | מציאת הפנים וקריאתן |
-| `cascade.py`, `network.py`, `imaging.py` | גלאי הפנים, רשת הנוירונים, עזרי תמונה |
+| `cascade.py`, `network.py` | גלאי הפנים ורשת הנוירונים |
+| `decoding.py`, `imaging.py` | פענוח תמונות ועזרי תמונה |
 | `mood.py` | בחירת מצב רוח יציב |
 | `music.py`, `instruments.py` | הלחנה וסינתזה |
 | `camera.py`, `player.py`, `runtime.py` | מצלמה, צליל והבדלי פלטפורמות |
