@@ -11,7 +11,7 @@ import flet as ft
 
 from . import views
 from .camera import CameraFeed
-from .imaging import decode
+from .decoding import decode
 from .mood import MOODS, MoodTracker
 from .player import Player
 from .runtime import offload
@@ -20,7 +20,8 @@ from .strings import ENGLISH, HEBREW
 from .vision import FaceReader, Reading
 
 FACE_LOST_AFTER = 2  # seconds without a face before asking for one
-CAMERA_LOST_AFTER = 25  # seconds without a picture before giving up
+FRAME_INTERVAL = 0.2  # seconds; reading faster only drains the battery
+MAX_CAMERA_FAILURES = 6  # in a row, before asking the user for help
 MAX_FRAME_GAP = 1.0  # a longer pause counts as this many seconds
 
 log = logging.getLogger(__name__)
@@ -32,8 +33,12 @@ class MoodTunes:
         self._texts = HEBREW
         self._state = State()
         self._reader = FaceReader()
-        self._player = Player(page)
-        self._camera = CameraFeed() if CameraFeed.is_supported(page) else None
+        self._bridge = asyncio.Lock()  # see camera.py
+        self._player = Player(page, self._bridge)
+        self._camera = CameraFeed(self._bridge) if CameraFeed.is_supported(page) else None
+        self._started = False
+        self._camera_running = False
+        self._frames_read = 0
         self._view: views.PlayerView | None = None  # None while on the welcome screen
         self._actions = views.Actions(
             start=self._start,
@@ -45,28 +50,37 @@ class MoodTunes:
             retry_camera=self._run_camera,
         )
 
-    def show_welcome(self) -> None:
-        self._page.scroll = None  # so the content can be centred
-        self._page.controls = [views.welcome(self._texts, self._actions)]
-        self._page.update()
+    async def run(self) -> None:
+        self._page.on_app_lifecycle_state_change = self._on_lifecycle_change
+        await self._show_screen()
+        await asyncio.sleep(0.5)  # let the screen appear first
+        await self._player.prepare(self._state.mood)  # so the music starts right away
 
-    def _show_player(self) -> None:
-        self._view = views.PlayerView(self._texts, self._actions, self._camera.view if self._camera else None)
-        self._page.scroll = ft.ScrollMode.AUTO
-        self._page.controls = [self._view.root]
-        self._refresh()
+    async def _show_screen(self) -> None:
+        """Build the current screen again, for example in another language."""
+        if self._started:
+            camera = self._camera.view if self._camera else None
+            self._view = views.PlayerView(self._texts, self._actions, camera)
+            self._page.controls = [self._view.root]
+            self._page.scroll = ft.ScrollMode.AUTO
+        else:
+            self._page.controls = [views.welcome(self._texts, self._actions)]
+            self._page.scroll = None  # so the content can be centred
+        await self._refresh()
 
-    def _refresh(self) -> None:
-        if self._view:
-            self._view.show(self._state)
+    async def _refresh(self) -> None:
+        async with self._bridge:
+            if self._view:
+                self._view.show(self._state)
             self._page.update()
 
     # Buttons
 
     async def _start(self, _: object = None) -> None:
-        if self._view:
+        if self._started:
             return
-        self._show_player()
+        self._started = True
+        await self._show_screen()
         self._play_mood()
         self._page.run_task(self._run_clock)
         self._page.run_task(self._run_camera)
@@ -74,33 +88,31 @@ class MoodTunes:
             await asyncio.sleep(1.5)
             await self._player.prepare(mood)
 
-    def _switch_language(self, _: object = None) -> None:
+    async def _switch_language(self, _: object = None) -> None:
         self._texts = ENGLISH if self._texts is HEBREW else HEBREW
-        if self._view:
-            self._show_player()
-        else:
-            self.show_welcome()
+        await self._show_screen()
 
-    def _choose(self, mood: str | None) -> None:
+    async def _choose(self, mood: str | None) -> None:
         """Play a mood by hand. Choosing it again returns to the camera."""
         self._state.chosen = None if mood == self._state.chosen else mood
         self._play_mood()
-        self._refresh()
+        await self._refresh()
 
-    def _recalibrate(self, _: object = None) -> None:
+    async def _recalibrate(self, _: object = None) -> None:
         self._state.tracker = MoodTracker()
-        self._choose(None)
+        await self._choose(None)
 
-    def _toggle_mute(self, _: object = None) -> None:
-        self._player.toggle_mute()
+    async def _toggle_mute(self, _: object = None) -> None:
+        await self._player.toggle_mute()
         self._state.muted = self._player.muted
-        self._refresh()
+        await self._refresh()
 
     async def _new_tune(self, _: object = None) -> None:
-        if self._view:
-            self._view.set_composing(True)
-            await self._player.new_tune()
-            self._view.set_composing(False)
+        self._state.composing = True
+        await self._refresh()
+        await self._player.new_tune()
+        self._state.composing = False
+        await self._refresh()
 
     def _play_mood(self) -> None:
         self._page.run_task(self._player.play, self._state.mood)
@@ -113,30 +125,43 @@ class MoodTunes:
             self._state.tick()
 
     async def _run_camera(self, _: object = None) -> None:
-        """Open the camera and read faces until it fails."""
-        self._set_status(Status.OPENING_CAMERA)
-        try:
-            if self._camera is None:
-                raise RuntimeError("the camera is not supported on this platform")
-            await self._camera.open()
-            await self._read_faces(self._camera)
-        except Exception as error:  # permission denied, no camera, unplugged...
-            log.warning("Camera stopped: %s", error)
-            self._set_status(Status.NO_CAMERA)
+        """Read faces, and reopen the camera when it stops.
+
+        A camera can stop at any time: the screen locks, another app takes it,
+        or the browser suspends the tab.
+        """
+        if self._camera is None:
+            await self._set_status(Status.NO_CAMERA)
+            return
+        if self._camera_running:
+            return
+        self._camera_running = True
+        failures = 0
+        await self._set_status(Status.OPENING_CAMERA)
+        while failures < MAX_CAMERA_FAILURES:
+            frames_before = self._frames_read
+            try:
+                await self._camera.open()
+                await self._read_faces(self._camera)
+            except Exception as error:  # permission denied, camera taken, picture never arrived...
+                log.warning("Camera stopped: %r", error)
+            if not self._camera.has_opened:
+                break  # it never worked, so trying again by itself will not help
+            failures = 1 if self._frames_read > frames_before else failures + 1
+            await self._set_status(Status.REOPENING_CAMERA)
+            await asyncio.sleep(failures)
+        self._camera_running = False
+        await self._set_status(Status.NO_CAMERA)
 
     async def _read_faces(self, camera: CameraFeed) -> None:
+        """Runs until the camera raises an error."""
         last_frame = last_face = time.monotonic()
-        self._set_status(Status.LOOKING_FOR_FACE)
+        await self._set_status(Status.LOOKING_FOR_FACE)
         while True:
-            try:
-                picture = await camera.frame()
-                reading = await offload(partial(self._read_picture, picture))
-            except Exception as error:  # a single bad frame is no reason to stop
-                if time.monotonic() - last_frame > CAMERA_LOST_AFTER:
-                    raise
-                log.debug("Skipped a frame: %s", error)
-                await asyncio.sleep(0.3)
-                continue
+            started = time.monotonic()
+            image = await decode(await camera.frame())
+            reading = await offload(partial(self._reader.read, image))
+            self._frames_read += 1
 
             now = time.monotonic()
             if reading:
@@ -145,11 +170,14 @@ class MoodTunes:
             elif now - last_face > FACE_LOST_AFTER:
                 self._state.status = Status.LOOKING_FOR_FACE
             last_frame = now
-            self._refresh()
-            await asyncio.sleep(0.03)
+            await self._refresh()
+            await asyncio.sleep(max(0.03, FRAME_INTERVAL - (now - started)))
 
-    def _read_picture(self, picture: bytes) -> Reading | None:
-        return self._reader.read(decode(picture))
+    def _on_lifecycle_change(self, event: ft.AppLifecycleStateChangeEvent) -> None:
+        """Bring the camera back when the user returns to the app."""
+        gave_up = self._state.status is Status.NO_CAMERA
+        if event.state == ft.AppLifecycleState.RESUME and gave_up and self._camera and self._camera.has_opened:
+            self._page.run_task(self._run_camera)
 
     def _update_mood(self, reading: Reading, dt: float) -> None:
         state, before = self._state, self._state.mood
@@ -158,16 +186,17 @@ class MoodTunes:
         if state.mood != before:
             self._play_mood()
 
-    def _set_status(self, status: Status) -> None:
+    async def _set_status(self, status: Status) -> None:
         self._state.status = status
-        self._refresh()
+        await self._refresh()
 
 
-def main(page: ft.Page) -> None:
+async def main(page: ft.Page) -> None:
+    ft.context.disable_auto_update()  # updates must wait for their turn, see camera.py
     page.title = "MoodTunes"
     page.bgcolor = views.BACKGROUND
     page.padding = 20
     page.theme_mode = ft.ThemeMode.DARK
     page.fonts = {"Regular": "OpenSans-Regular.ttf", "Bold": "OpenSans-Bold.ttf"}
     page.theme = page.dark_theme = ft.Theme(color_scheme_seed=views.COLORS["calm"], font_family="Regular")
-    MoodTunes(page).show_welcome()
+    await MoodTunes(page).run()

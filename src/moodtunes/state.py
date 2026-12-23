@@ -14,6 +14,7 @@ class Status(Enum):
     """Values are keys of the interface texts."""
 
     OPENING_CAMERA = "camera_wait"
+    REOPENING_CAMERA = "camera_again"
     LOOKING_FOR_FACE = "looking"
     CALIBRATING = "relax"
     NO_CAMERA = "no_camera"
@@ -26,6 +27,7 @@ class State:
     status: Status = Status.OPENING_CAMERA
     chosen: str | None = None  # a mood picked by hand
     muted: bool = False
+    composing: bool = False  # a new tune was asked for
     history: list[tuple[str, int]] = field(default_factory=list)  # (mood, seconds)
 
     @property

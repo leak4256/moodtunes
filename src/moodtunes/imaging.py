@@ -2,21 +2,7 @@
 
 from __future__ import annotations
 
-import io
-
 import numpy as np
-from PIL import Image, ImageOps
-
-MAX_SIDE = 400  # pixels; more detail does not help the detector
-
-
-def decode(data: bytes) -> np.ndarray:
-    """Decode a camera picture to a small, upright grey image."""
-    with Image.open(io.BytesIO(data)) as picture:
-        picture.draft("L", (MAX_SIDE, MAX_SIDE))  # lets the JPEG decoder skip detail
-        grey = ImageOps.exif_transpose(picture).convert("L")
-    grey.thumbnail((MAX_SIDE, MAX_SIDE))
-    return np.asarray(grey)
 
 
 def resize(image: np.ndarray, height: int, width: int) -> np.ndarray:

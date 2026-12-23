@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 
 import flet as ft
 import flet_audio as fta
@@ -13,22 +14,25 @@ from .runtime import offload
 
 VOLUME = 0.9
 FADE_SECONDS = 1.2
-FADE_STEPS = 12
+FADE_STEP_SECONDS = 0.1
 
 
 class Player:
-    def __init__(self, page: ft.Page):
+    def __init__(self, page: ft.Page, bridge: asyncio.Lock):
         self._page = page
+        self._bridge = bridge  # see camera.py
         self._tracks: dict[str, fta.Audio] = {}
-        self._lock = asyncio.Lock()
+        self._lock = asyncio.Lock()  # one change of track at a time
+        self._composing = asyncio.Lock()
         self._wanted: str | None = None
         self._playing: str | None = None
         self.muted = False
 
     async def prepare(self, mood: str) -> None:
         """Compose the mood's tune, unless there already is one."""
-        if mood not in self._tracks:
-            await self._compose(mood)
+        async with self._composing:
+            if mood not in self._tracks:
+                await self._compose(mood)
 
     async def play(self, mood: str) -> None:
         """Fade to `mood`. If several requests arrive, only the latest wins."""
@@ -39,11 +43,13 @@ class Player:
             await self.prepare(mood)
             old = self._tracks[self._playing] if self._playing else None
             new = self._tracks[mood]
-            await new.play()
+            async with self._bridge:
+                await new.play()
             self._playing = mood
             await self._crossfade(old, new)
             if old:
-                await old.pause()
+                async with self._bridge:
+                    await old.pause()
 
     async def new_tune(self) -> None:
         """Replace the current tune with a fresh one in the same mood."""
@@ -52,35 +58,46 @@ class Player:
             if mood is None:
                 return
             await self._crossfade(self._tracks[mood], None)
-            await self._tracks[mood].pause()
+            async with self._bridge:
+                await self._tracks[mood].pause()
             await self._compose(mood)
-            await self._tracks[mood].play()
+            async with self._bridge:
+                await self._tracks[mood].play()
             await self._crossfade(None, self._tracks[mood])
 
-    def toggle_mute(self) -> None:
+    async def toggle_mute(self) -> None:
         self.muted = not self.muted
         if self._playing:
-            self._set_volume(self._tracks[self._playing], VOLUME)
+            track = self._tracks[self._playing]
+            track.volume = self._audible(VOLUME)
+            async with self._bridge:
+                track.update()
 
     async def _compose(self, mood: str) -> None:
         seed = random.randrange(2**31)
         wav = await offload(lambda: to_wav(compose(mood, seed)))
-        old = self._tracks.get(mood)
-        self._tracks[mood] = fta.Audio(src=wav, volume=0, release_mode=fta.ReleaseMode.LOOP)
-        self._page.services.append(self._tracks[mood])
-        if old:
-            self._page.services.remove(old)
-        self._page.update()
+        new, old = fta.Audio(src=wav, volume=0, release_mode=fta.ReleaseMode.LOOP), self._tracks.get(mood)
+        async with self._bridge:
+            self._page.services.append(new)
+            if old:
+                self._page.services.remove(old)
+            self._page.update()
+        self._tracks[mood] = new
 
     async def _crossfade(self, old: fta.Audio | None, new: fta.Audio | None) -> None:
-        for step in range(1, FADE_STEPS + 1):
-            share = step / FADE_STEPS
+        started = time.monotonic()
+        share = 0.0
+        while share < 1:
+            await asyncio.sleep(FADE_STEP_SECONDS)
+            share = min(1.0, (time.monotonic() - started) / FADE_SECONDS)
             if old:
-                self._set_volume(old, VOLUME * (1 - share))
+                old.volume = self._audible(VOLUME * (1 - share))
             if new:
-                self._set_volume(new, VOLUME * share)
-            await asyncio.sleep(FADE_SECONDS / FADE_STEPS)
+                new.volume = self._audible(VOLUME * share)
+            async with self._bridge:
+                for track in (old, new):
+                    if track:
+                        track.update()
 
-    def _set_volume(self, track: fta.Audio, volume: float) -> None:
-        track.volume = 0 if self.muted else volume
-        track.update()
+    def _audible(self, volume: float) -> float:
+        return 0.0 if self.muted else volume

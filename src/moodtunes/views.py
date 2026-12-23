@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import flet as ft
@@ -31,7 +32,7 @@ class Actions:
 
     start: Handler
     switch_language: Handler
-    choose: Callable[[str | None], None]
+    choose: Callable[[str | None], Awaitable[None]]
     toggle_mute: Handler
     new_tune: Handler
     recalibrate: Handler
@@ -113,14 +114,11 @@ class PlayerView:
             bar.value = round(score, 2)
         self._show_status(state, color)
         self._mute.icon = ft.Icons.VOLUME_OFF if state.muted else ft.Icons.VOLUME_UP
+        self._new_tune.disabled = state.composing
         self._mute.tooltip = texts["unmute" if state.muted else "mute"]
         self._timeline.controls = [
             ft.Container(expand=seconds, bgcolor=COLORS[name], border_radius=4) for name, seconds in state.history
         ]
-
-    def set_composing(self, composing: bool) -> None:
-        self._new_tune.disabled = composing
-        self._new_tune.update()
 
     def _show_status(self, state: State, color: str) -> None:
         reading = state.status is Status.READING
@@ -174,9 +172,9 @@ class PlayerView:
         )
 
     def _build_mood_panel(self) -> ft.Control:
-        texts, actions = self._texts, self._actions
+        texts = self._texts
         self._source = _label(texts, color=GREY)
-        self._back = ft.TextButton(texts["back"], on_click=lambda _: actions.choose(None))
+        self._back = ft.TextButton(texts["back"], on_click=partial(self._choose, None))
         self._mood = _label(texts, size=48, font_family="Bold")
         self._tune = _label(texts, size=20)
         self._bars = {
@@ -205,8 +203,11 @@ class PlayerView:
             padding=ft.Padding.symmetric(vertical=9, horizontal=8),
             border_radius=10,
             ink=True,
-            on_click=lambda _: self._actions.choose(mood),
+            on_click=partial(self._choose, mood),
         )
+
+    async def _choose(self, mood: str | None, _: object = None) -> None:
+        await self._actions.choose(mood)
 
     def _row(self, *controls: ft.Control, **options: Any) -> ft.Row:
         return ft.Row(list(controls), rtl=self._texts.rtl, **options)

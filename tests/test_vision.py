@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from moodtunes.imaging import decode
+from moodtunes.decoding import decode_with_pillow
 from moodtunes.vision import FaceReader
 
 # Eileen Collins, NASA portrait (public domain)
@@ -12,7 +12,7 @@ PHOTO = Path(__file__).parent / "astronaut.jpg"
 
 @pytest.fixture(scope="module")
 def photo():
-    return decode(PHOTO.read_bytes())
+    return decode_with_pillow(PHOTO.read_bytes())
 
 
 @pytest.mark.parametrize("turns", range(4))
