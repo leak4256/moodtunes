@@ -1,0 +1,60 @@
+name: Build Android and web
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+env:
+  PYTHONUTF8: 1
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install flet==1.1.4 flet-camera==1.1.4 flet-audio==1.1.4 numpy pillow pytest ruff mypy
+      - run: ruff check . && ruff format --check .
+      - run: mypy
+      - run: python -m pytest
+
+  web:
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install "flet==1.1.4" "flet-cli==1.1.4" "flet-web==1.1.4"
+      - run: flet publish --app-name MoodTunes --route-url-strategy hash --base-url "${{ github.event.repository.name }}"
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: dist }
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install "flet==1.1.4" "flet-cli==1.1.4"
+      - run: flet build apk --yes --verbose
+      - name: Publish the APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$(find build/apk -name '*.apk' | head -1)" MoodTunes.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest MoodTunes.apk --title "MoodTunes" --notes "Android app" --target "$GITHUB_SHA"
